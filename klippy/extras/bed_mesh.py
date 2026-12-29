@@ -4,7 +4,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging, math, json, collections
-from . import probe
+from . import manual_probe, probe
 
 PROFILE_VERSION = 1
 PROFILE_OPTIONS = {
@@ -135,34 +135,30 @@ class BedMesh:
         self.toolhead = self.printer.lookup_object('toolhead')
         self.bmc.print_generated_points(logging.info, truncate=True)
     def set_mesh(self, mesh):
-        if mesh is not None and self.fade_end != self.FADE_DISABLE:
-            self.log_fade_complete = True
-            if self.base_fade_target is None:
-                self.fade_target = mesh.get_z_average()
-            else:
-                self.fade_target = self.base_fade_target
-                min_z, max_z = mesh.get_z_range()
-                if (not min_z <= self.fade_target <= max_z and
-                        self.fade_target != 0.):
-                    # fade target is non-zero, out of mesh range
-                    err_target = self.fade_target
-                    self.z_mesh = None
-                    self.fade_target = 0.
-                    raise self.gcode.error(
-                        "bed_mesh: ERROR, fade_target lies outside of mesh z "
-                        "range\nmin: %.4f, max: %.4f, fade_target: %.4f"
-                        % (min_z, max_z, err_target))
+        # Validate a replacement before changing the active transform.
+        fade = mesh is not None and self.fade_end != self.FADE_DISABLE
+        fade_target = 0.
+        if fade:
             min_z, max_z = mesh.get_z_range()
-            if self.fade_dist <= max(abs(min_z), abs(max_z)):
-                self.z_mesh = None
-                self.fade_target = 0.
+            fade_target = self.base_fade_target
+            if fade_target is None:
+                fade_target = mesh.get_z_average()
+            elif fade_target != 0. and not min_z <= fade_target <= max_z:
                 raise self.gcode.error(
-                    "bed_mesh:  Mesh extends outside of the fade range, "
-                    "please see the fade_start and fade_end options in"
-                    "example-extras.cfg. fade distance: %.2f mesh min: %.4f"
-                    "mesh max: %.4f" % (self.fade_dist, min_z, max_z))
-        else:
-            self.fade_target = 0.
+                    "bed_mesh: ERROR, fade_target lies outside of mesh z "
+                    "range\nmin: %.4f, max: %.4f, fade_target: %.4f"
+                    % (min_z, max_z, fade_target))
+            # The forward map must remain increasing through the fade.
+            # Its slope is 1 - (mesh_z - fade_target) / fade_dist.
+            if self.fade_dist <= max(abs(min_z), abs(max_z),
+                                     max_z - fade_target):
+                raise self.gcode.error(
+                    "bed_mesh: Mesh extends outside of the fade range. "
+                    "Check fade_start, fade_end and fade_target. "
+                    "Fade distance: %.2f mesh min: %.4f mesh max: %.4f"
+                    % (self.fade_dist, min_z, max_z))
+        self.log_fade_complete = fade
+        self.fade_target = fade_target
         self.tool_offset = 0.
         self.z_mesh = mesh
         self.splitter.initialize(mesh, self.fade_target)
@@ -192,10 +188,11 @@ class BedMesh:
             factor = 1.
             z_adj = max_adj - self.fade_target
             fade_z_pos = z + self.tool_offset
-            if min(fade_z_pos, (fade_z_pos - max_adj)) >= self.fade_end:
+            # Map the two logical breakpoints into toolhead coordinates.
+            if fade_z_pos >= self.fade_end + self.fade_target:
                 # Fade out is complete, no factor
                 factor = 0.
-            elif max(fade_z_pos, (fade_z_pos - max_adj)) >= self.fade_start:
+            elif fade_z_pos > self.fade_start + max_adj:
                 # Likely in the process of fading out adjustment.
                 # Because we don't yet know the gcode z position, use
                 # algebra to calculate the factor from the toolhead pos
@@ -206,8 +203,8 @@ class BedMesh:
             self.last_position[:] = [x, y, z - final_z_adj] + cur_pos[3:]
         return list(self.last_position)
     def move(self, newpos, speed):
-        factor = self.get_z_factor(newpos[2])
-        if self.z_mesh is None or not factor:
+        if (self.z_mesh is None or
+                not self.get_z_factor(min(self.last_position[2], newpos[2]))):
             # No mesh calibrated, or mesh leveling phased out.
             x, y, z = newpos[:3]
             if self.log_fade_complete:
@@ -217,7 +214,10 @@ class BedMesh:
                     % (z, self.fade_target))
             self.toolhead.move([x, y, z + self.fade_target] + newpos[3:], speed)
         else:
-            self.splitter.build_move(self.last_position, newpos, factor)
+            fade_z = (self.fade_start - self.tool_offset,
+                      self.fade_end - self.tool_offset)
+            self.splitter.build_move(self.last_position, newpos,
+                                     self.get_z_factor, fade_z)
             while not self.splitter.traverse_complete:
                 split_move = self.splitter.split()
                 if split_move:
@@ -478,30 +478,27 @@ class BedMeshCalibrate:
         adjusted_mesh_min = [x - margin for x in mesh_min]
         adjusted_mesh_max = [x + margin for x in mesh_max]
 
-        # Force margin to respect original mesh bounds
-        adjusted_mesh_min[0] = max(adjusted_mesh_min[0],
-                                   self.orig_config["mesh_min"][0])
-        adjusted_mesh_min[1] = max(adjusted_mesh_min[1],
-                                   self.orig_config["mesh_min"][1])
-        adjusted_mesh_max[0] = min(adjusted_mesh_max[0],
-                                   self.orig_config["mesh_max"][0])
-        adjusted_mesh_max[1] = min(adjusted_mesh_max[1],
-                                   self.orig_config["mesh_max"][1])
+        # Object polygons use bed coordinates, while round mesh bounds
+        # are relative to the configured center, including any override.
+        lo, hi = self.mesh_min, self.mesh_max
+        if self.radius is not None:
+            lo = [v - self.radius for v in self.origin]
+            hi = [v + self.radius for v in self.origin]
+        for i in range(2):
+            if hi[i] <= lo[i]:
+                raise BedMeshError("bed_mesh: invalid adaptive bounds")
+            adjusted_mesh_min[i] = max(adjusted_mesh_min[i], lo[i])
+            adjusted_mesh_max[i] = min(adjusted_mesh_max[i], hi[i])
+            if adjusted_mesh_max[i] < adjusted_mesh_min[i]:
+                return False
 
-        adjusted_mesh_size = (adjusted_mesh_max[0] - adjusted_mesh_min[0],
-                              adjusted_mesh_max[1] - adjusted_mesh_min[1])
-
-        # Compute a ratio between the adapted and original sizes
-        ratio = (adjusted_mesh_size[0] /
-                 (self.orig_config["mesh_max"][0] -
-                  self.orig_config["mesh_min"][0]),
-                 adjusted_mesh_size[1] /
-                 (self.orig_config["mesh_max"][1] -
-                  self.orig_config["mesh_min"][1]))
+        adjusted_mesh_size = [adjusted_mesh_max[i] - adjusted_mesh_min[i]
+                              for i in range(2)]
+        ratio = tuple(adjusted_mesh_size[i] / (hi[i] - lo[i])
+                      for i in range(2))
 
         gcmd.respond_info("Original mesh bounds: (%s,%s)" %
-                          (self.orig_config["mesh_min"],
-                           self.orig_config["mesh_max"]))
+                          (lo, hi))
         gcmd.respond_info("Original probe count: (%s,%s)" %
                           (self.mesh_config["x_count"],
                            self.mesh_config["y_count"]))
@@ -527,10 +524,17 @@ class BedMeshCalibrate:
         gcmd.respond_info("Adapted probe count: (%s,%s)" %
                           (new_x_probe_count, new_y_probe_count))
 
-        # If the adapted mesh size is too small, adjust it to something
-        # useful.
-        adjusted_mesh_size = (max(adjusted_mesh_size[0], new_x_probe_count),
-                              max(adjusted_mesh_size[1], new_y_probe_count))
+        # Widen narrow strips around their center, shifting inward at
+        # either edge. Apply the adjusted span to the actual endpoints.
+        for i, count in enumerate((new_x_probe_count, new_y_probe_count)):
+            if adjusted_mesh_size[i] >= count:
+                continue
+            size = min(float(count), hi[i] - lo[i])
+            mid = (adjusted_mesh_min[i] + adjusted_mesh_max[i]) * .5
+            start = constrain(mid - .5 * size, lo[i], hi[i] - size)
+            adjusted_mesh_min[i] = start
+            adjusted_mesh_max[i] = start + size
+            adjusted_mesh_size[i] = size
 
         if self.radius is not None:
             adapted_radius = math.sqrt((adjusted_mesh_size[0] ** 2) +
@@ -539,8 +543,8 @@ class BedMeshCalibrate:
                               (adjusted_mesh_size[0] / 2),
                               adjusted_mesh_min[1] +
                               (adjusted_mesh_size[1] / 2))
-            to_adapted_origin = math.sqrt(adapted_origin[0]**2 +
-                                          adapted_origin[1]**2)
+            to_adapted_origin = math.hypot(adapted_origin[0] - self.origin[0],
+                                           adapted_origin[1] - self.origin[1])
             # If the adapted mesh size is smaller than the default/full
             # mesh, adjust the parameters. Otherwise, just do the full mesh.
             if adapted_radius + to_adapted_origin < self.radius:
@@ -558,9 +562,21 @@ class BedMeshCalibrate:
             self.mesh_max = adjusted_mesh_max
             self.mesh_config["x_count"] = new_x_probe_count
             self.mesh_config["y_count"] = new_y_probe_count
-        self._profile_name = None
         return True
     def update_config(self, gcmd):
+        # Check the requested grid before resetting the calibration or
+        # letting adaptive probing change the number of points.
+        params = gcmd.get_command_parameters()
+        round_count = None
+        if (self.orig_config['radius'] is not None
+                and "ROUND_PROBE_COUNT" in params):
+            round_count = gcmd.get_int('ROUND_PROBE_COUNT', minval=3)
+            if not round_count & 1:
+                raise gcmd.error(
+                    "bed_mesh: ROUND_PROBE_COUNT must be odd for round beds")
+        # A manual probe releases the G-Code mutex between points.
+        # A new calibration or dump with overrides would replace its path.
+        manual_probe.verify_no_manual_probe(self.printer)
         # reset default configuration
         self.radius = self.orig_config['radius']
         self.origin = self.orig_config['origin']
@@ -569,7 +585,6 @@ class BedMeshCalibrate:
         for key in list(self.mesh_config.keys()):
             self.mesh_config[key] = self.orig_config[key]
 
-        params = gcmd.get_command_parameters()
         need_cfg_update = False
         if self.radius is not None:
             if "MESH_RADIUS" in params:
@@ -581,10 +596,9 @@ class BedMeshCalibrate:
             if "MESH_ORIGIN" in params:
                 self.origin = parse_gcmd_coord(gcmd, 'MESH_ORIGIN')
                 need_cfg_update = True
-            if "ROUND_PROBE_COUNT" in params:
-                cnt = gcmd.get_int('ROUND_PROBE_COUNT', minval=3)
-                self.mesh_config['x_count'] = cnt
-                self.mesh_config['y_count'] = cnt
+            if round_count is not None:
+                self.mesh_config['x_count'] = round_count
+                self.mesh_config['y_count'] = round_count
                 need_cfg_update = True
         else:
             if "MESH_MIN" in params:
@@ -609,7 +623,8 @@ class BedMeshCalibrate:
             self.mesh_config['algo'] = gcmd.get('ALGORITHM').strip().lower()
             need_cfg_update = True
 
-        need_cfg_update |= self.set_adaptive_mesh(gcmd)
+        adaptive = self.set_adaptive_mesh(gcmd)
+        need_cfg_update |= adaptive
         probe_method = gcmd.get("METHOD", "automatic")
 
         self._verify_algorithm(gcmd.error)
@@ -626,6 +641,7 @@ class BedMeshCalibrate:
                 self.mesh_config, self.mesh_min, self.mesh_max,
                 self.radius, self.origin, probe_method
             )
+        return adaptive
     def dump_calibration(self, gcmd=None):
         if gcmd is not None and gcmd.get_command_parameters():
             self.update_config(gcmd)
@@ -642,14 +658,15 @@ class BedMeshCalibrate:
         }
     cmd_BED_MESH_CALIBRATE_help = "Perform Mesh Bed Leveling"
     def cmd_BED_MESH_CALIBRATE(self, gcmd):
-        self._profile_name = gcmd.get('PROFILE', "default")
-        if not self._profile_name.strip():
+        profile = gcmd.get('PROFILE', "default")
+        if not profile.strip():
             raise gcmd.error("Value for parameter 'PROFILE' must be specified")
-        self.bedmesh.set_mesh(None)
         try:
-            self.update_config(gcmd)
+            adaptive = self.update_config(gcmd)
         except BedMeshError as e:
             raise gcmd.error(str(e))
+        self._profile_name = None if adaptive else profile
+        self.bedmesh.set_mesh(None)
         self.probe_mgr.start_probe(gcmd)
     def probe_finalize(self, positions):
         z_offset = 0.
@@ -923,15 +940,21 @@ class ProbeManager:
                     # rectangular bed, append
                     points.append((pos_x, pos_y))
                 else:
-                    # round bed, check distance from origin
-                    dist_from_origin = math.sqrt(pos_x*pos_x + pos_y*pos_y)
-                    if dist_from_origin <= radius:
+                    # Use the grid's integer hundredths of a mm. Floating
+                    # point drift can otherwise drop only one end of a row.
+                    px, py = round(pos_x * 100), round(pos_y * 100)
+                    if math.hypot(px, py) / 100. <= radius:
                         points.append(
-                            (origin[0] + pos_x, origin[1] + pos_y))
+                            (origin[0] + px / 100., origin[1] + py / 100.))
             pos_y += y_dist
         if self.zero_ref_pos is None or probe_method == "manual":
             # Zero Reference Disabled
             self.zref_mode = ZrefMode.DISABLED
+        elif radius is not None:
+            dx = self.zero_ref_pos[0] - origin[0]
+            dy = self.zero_ref_pos[1] - origin[1]
+            self.zref_mode = (ZrefMode.IN_MESH if math.hypot(dx, dy) <= radius
+                              else ZrefMode.PROBE)
         elif within(self.zero_ref_pos, mesh_min, mesh_max):
             # Zero Reference position within mesh
             self.zref_mode = ZrefMode.IN_MESH
@@ -940,16 +963,21 @@ class ProbeManager:
             self.zref_mode = ZrefMode.PROBE
         self.base_points = points
         self.substitutes.clear()
-        # adjust overshoot
-        og_min_x = self.orig_config["mesh_min"][0]
-        og_max_x = self.orig_config["mesh_max"][0]
-        add_ovs = min(max(0, min_x - og_min_x), max(0, og_max_x - max_x))
+        # Only add scan clearance that remains inside the original mesh.
+        if radius is not None:
+            ox, oy = self.orig_config["origin"]
+            shift = math.hypot(origin[0] - ox, origin[1] - oy)
+            add_ovs = max(0., self.orig_config["radius"] - shift - radius)
+        else:
+            og_min_x = self.orig_config["mesh_min"][0]
+            og_max_x = self.orig_config["mesh_max"][0]
+            add_ovs = max(0., min(min_x - og_min_x, og_max_x - max_x))
         self.overshoot = self.cfg_overshoot + math.floor(add_ovs)
         min_pt, max_pt = (min_x, min_y), (max_x, max_y)
-        self._process_faulty_regions(min_pt, max_pt, radius)
+        self._process_faulty_regions(min_pt, max_pt, radius, origin)
         self.probe_helper.update_probe_points(self.get_std_path(), 3)
 
-    def _process_faulty_regions(self, min_pt, max_pt, radius):
+    def _process_faulty_regions(self, min_pt, max_pt, radius, origin):
         if not self.faulty_regions:
             return
         # Cannot probe a reference within a faulty region
@@ -993,7 +1021,8 @@ class ProbeManager:
                     if within(ac, min_pt, max_pt, .000001):
                         valid_coords.append(ac)
                 else:
-                    dist_from_origin = math.sqrt(ac[0]*ac[0] + ac[1]*ac[1])
+                    dist_from_origin = math.hypot(ac[0] - origin[0],
+                                                  ac[1] - origin[1])
                     if dist_from_origin <= radius:
                         valid_coords.append(ac)
             if not valid_coords:
@@ -1255,6 +1284,7 @@ class RapidScanHelper:
 
 
 class MoveSplitter:
+    EPSILON = 1.e-10
     def __init__(self, config, gcode):
         self.split_delta_z = config.getfloat(
             'split_delta_z', .025, minval=0.01)
@@ -1266,21 +1296,34 @@ class MoveSplitter:
     def initialize(self, mesh, fade_offset):
         self.z_mesh = mesh
         self.fade_offset = fade_offset
-    def build_move(self, prev_pos, next_pos, factor):
+    def build_move(self, prev_pos, next_pos, get_z_factor, fade_z):
         self.prev_pos = tuple(prev_pos)
         self.next_pos = tuple(next_pos)
         self.current_pos = list(prev_pos)
-        self.z_factor = factor
+        self.get_z_factor = get_z_factor
         self.z_offset = self._calc_z_offset(prev_pos)
         self.traverse_complete = False
-        self.distance_checked = 0.
         axes_d = [np - pp for np, pp in zip(self.next_pos, self.prev_pos)]
         self.total_move_length = math.sqrt(sum([d*d for d in axes_d[:3]]))
-        self.axis_move = [not isclose(d, 0., abs_tol=1e-10) for d in axes_d]
+        self.axis_move = [abs(d) > self.EPSILON for d in axes_d]
+        self.next_check = self.total_move_length
+        if self.axis_move[0] or self.axis_move[1]:
+            self.next_check = self.move_check_distance
+        # The fade changes slope even on moves shorter than the regular
+        # sampling interval and on Z moves with extrusion.
+        self.fade_splits = []
+        if self.axis_move[2] and fade_z[0] != fade_z[1]:
+            for z in fade_z:
+                t = (z - prev_pos[2]) / axes_d[2]
+                distance = t * self.total_move_length
+                if (self.EPSILON < distance <
+                        self.total_move_length - self.EPSILON):
+                    self.fade_splits.append(distance)
+            self.fade_splits.sort(reverse=True)
     def _calc_z_offset(self, pos):
         z = self.z_mesh.calc_z(pos[0], pos[1])
         offset = self.fade_offset
-        return self.z_factor * (z - offset) + offset
+        return self.get_z_factor(pos[2]) * (z - offset) + offset
     def _set_next_move(self, distance_from_prev):
         t = distance_from_prev / self.total_move_length
         if t > 1. or t < 0.:
@@ -1293,18 +1336,25 @@ class MoveSplitter:
                     t, self.prev_pos[i], self.next_pos[i])
     def split(self):
         if not self.traverse_complete:
-            if self.axis_move[0] or self.axis_move[1]:
-                # X and/or Y axis move, traverse if necessary
-                while self.distance_checked + self.move_check_distance \
-                        < self.total_move_length:
-                    self.distance_checked += self.move_check_distance
-                    self._set_next_move(self.distance_checked)
-                    next_z = self._calc_z_offset(self.current_pos)
-                    if abs(next_z - self.z_offset) >= self.split_delta_z:
-                        self.z_offset = next_z
-                        newpos = list(self.current_pos)
-                        newpos[2] += self.z_offset
-                        return newpos
+            # A boundary also consumes any coincident regular sample.
+            eps = self.EPSILON
+            while self.fade_splits or self.next_check < self.total_move_length:
+                boundary = (self.fade_splits and
+                            self.fade_splits[-1] <= self.next_check + eps)
+                if boundary:
+                    distance = self.fade_splits.pop()
+                else:
+                    distance = self.next_check
+                if abs(distance - self.next_check) <= eps:
+                    self.next_check += self.move_check_distance
+                self._set_next_move(distance)
+                next_z = self._calc_z_offset(self.current_pos)
+                if (boundary or
+                        abs(next_z - self.z_offset) >= self.split_delta_z):
+                    self.z_offset = next_z
+                    newpos = list(self.current_pos)
+                    newpos[2] += self.z_offset
+                    return newpos
             # end of move reached
             self.current_pos[:] = self.next_pos
             self.z_offset = self._calc_z_offset(self.current_pos)
